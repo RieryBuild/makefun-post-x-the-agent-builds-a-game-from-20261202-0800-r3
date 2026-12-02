@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>POLARITY PURGE — flip the light</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0a0618; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Segoe UI", system-ui, sans-serif; }
+  #wrap { position: relative; width: 720px; height: 960px; }
+  canvas { display: block; width: 720px; height: 960px; background: #0a0618; border-radius: 18px;
+           box-shadow: 0 0 60px rgba(255, 255, 255, .12), 0 0 120px rgba(255, 0, 128, .12); }
+  #hint { position: absolute; left: 0; right: 0; bottom: -42px; text-align: center;
+          color: #8f86b8; font-size: 15px; letter-spacing: .04em; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="720" height="960"></canvas>
+  <div id="hint">TAP / SPACE — flip polarity &nbsp;·&nbsp; absorb your colour &nbsp;·&nbsp; purge to clear</div>
+</div>
+<script>
+'use strict';
+/* POLARITY PURGE — built from ONE prompt:
+   "Build a tiny 2D game in one HTML file: a glowing core sits at the center
+   and flips between white and black polarity, bullets stream in from all
+   directions in two colors, tap to flip polarity — absorb bullets that match
+   your color for score and charge, a bullet that doesn't match costs a life,
+   fill the purge meter to unleash a screen-clearing shockwave, survive 40
+   seconds, 3 lives, combos multiply the score, neon white and black on dark,
+   HUD showing score, combo, lives, purge meter and timer, with a title
+   screen and win/lose screens."
+   Deterministic by construction: fixed 1/60 s timestep, a fixed bullet spawn
+   table (zero RNG in gameplay), bullet positions computed ANALYTICALLY from
+   spawn parameters + elapsed time (never integrated, so zero floating-point
+   drift), and an autoplay feedback controller that flips polarity to match
+   the nearest bullet's colour, so every run plays identically. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 720, H = 960;
+const CX = W / 2, CY = H / 2;          // the core sits dead centre
+const CORE_R = 52;                     // core radius
+const SPAWN_R = 440;                   // bullets spawn on this circle
+const HIT_R = CORE_R + 14;             // a bullet at this radius touches the core
+const DT = 1 / 60;
+const GAME_TIME = 40;
+const PURGE_PER_ABSORB = 8;            // ~13 absorbs fill the 100-point meter
+
+// ---- deterministic helpers (visuals only) ----
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261202); // fixed seed: same starfield every run
+const stars = [];
+for (let i = 0; i < 130; i++) stars.push({ x: rng() * W, y: rng() * H, r: rng() * 1.8 + .4, tw: rng() * 6.28 });
+
+// ---- pre-rendered bullet sprites (cheap glow: drawImage, NO shadowBlur per bullet) ----
+function makeSprite(draw) {
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 64;
+  draw(c.getContext('2d'));
+  return c;
+}
+// WHITE bullet: a bright white orb with a cyan rim.
+const SPRITE_W = makeSprite((g) => {
+  const grad = g.createRadialGradient(32, 32, 2, 32, 32, 30);
+  grad.addColorStop(0, '#ffffff');
+  grad.addColorStop(0.45, '#dff6ff');
+  grad.addColorStop(0.8, 'rgba(0,229,255,0.55)');
+  grad.addColorStop(1, 'rgba(0,229,255,0)');
+  g.fillStyle = grad;
+  g.beginPath(); g.arc(32, 32, 30, 0, 6.283); g.fill();
+  g.strokeStyle = '#eafcff'; g.lineWidth = 2.5;
+  g.beginPath(); g.arc(32, 32, 15, 0, 6.283); g.stroke();
+});
+// BLACK bullet: a dark violet orb with a bright magenta rim (reads as "black" but stays visible on dark).
+const SPRITE_B = makeSprite((g) => {
+  const grad = g.createRadialGradient(32, 32, 2, 32, 32, 30);
+  grad.addColorStop(0, '#1a0b2e');
+  grad.addColorStop(0.5, '#3d1a5e');
+  grad.addColorStop(0.8, 'rgba(255,45,120,0.55)');
+  grad.addColorStop(1, 'rgba(255,45,120,0)');
+  g.fillStyle = grad;
+  g.beginPath(); g.arc(32, 32, 30, 0, 6.283); g.fill();
+  g.strokeStyle = '#ff2d78'; g.lineWidth = 3;
+  g.beginPath(); g.arc(32, 32, 15, 0, 6.283); g.stroke();
+  g.fillStyle = '#ff2d78';
+  g.beginPath(); g.arc(32, 32, 4, 0, 6.283); g.fill();
+});
+
+// ---- the bullet spawn table: fixed, zero RNG. Built by a deterministic
+//      wave generator (fixed numbers only) — every bullet's time, angle,
+//      speed and colour is hard-coded by the wave definitions below. ----
+const SPAWNS = [];
+function addBullet(t, angleDeg, speed, color) {
+  SPAWNS.push({ t, angle: angleDeg * Math.PI / 180, speed, color });
+}
+function addRing(t, n, offsetDeg, speed, color) {
+  for (let i = 0; i < n; i++) addBullet(t, offsetDeg + (i * 360) / n, speed, color);
+}
+// Wave 1 — warm-up (0–6 s): single bullets in clusters of 3 same colour.
+addBullet(1.0, 0, 60, 'W'); addBullet(2.0, 120, 60, 'W'); addBullet(3.0, 240, 60, 'W');
+addBullet(4.0, 60, 60, 'B'); addBullet(5.0, 180, 60, 'B'); addBullet(6.0, 300, 60, 'B');
+// Wave 2 — pairs (6–12 s): two bullets at once, same colour, every 1.5 s.
+addBullet(7.0, 30, 65, 'W'); addBullet(7.0, 210, 65, 'W');
+addBullet(8.5, 90, 65, 'W'); addBullet(8.5, 270, 65, 'W');
+addBullet(10.0, 150, 65, 'B'); addBullet(10.0, 330, 65, 'B');
+addBullet(11.5, 0, 65, 'B'); addBullet(11.5, 180, 65, 'B');
+// Wave 3 — rings (12–18 s): a ring of 8 white, then a ring of 8 black.
+addRing(13.0, 8, 0, 70, 'W');
+addRing(16.0, 8, 22.5, 70, 'B');
+// Wave 4 — spiral (18–24 s): one bullet every 0.5 s, angle +45° each, colours in pairs.
+for (let i = 0; i < 11; i++) {
+  addBullet(18.5 + i * 0.5, (i * 45) % 360, 75, (i % 4 < 2) ? 'W' : 'B');
+}
+// Wave 5 — walls (24–30 s): a wall of 5 white from below, then 5 black from above.
+for (let k = 0; k < 5; k++) addBullet(25.0, 80 + k * 5, 80, 'W');
+for (let k = 0; k < 5; k++) addBullet(28.0, 260 + k * 5, 80, 'B');
+// Wave 6 — storm (30–34 s): fast bullets every 0.5 s, golden-angle spread,
+// alternating colours. (Shortened from 10 bullets to 8, ending 33.5 s, so the
+// storm clears before the finale rings arrive.)
+for (let i = 0; i < 8; i++) {
+  addBullet(30.0 + i * 0.5, (i * 137.5) % 360, 90, (i % 2 === 0) ? 'W' : 'B');
+}
+// Wave 7 — finale (34–40 s): TWO sequenced rings, one colour each, 1 s apart
+// so the controller (and a human) can flip between them. A single mixed-colour
+// ring arriving all at once is UNBLOCKABLE (the core can only match one colour),
+// which is why the retimed 12-bullet mixed ring lost the autoplay 3–0.
+for (let i = 0; i < 6; i++) addBullet(34.0, i * 60, 80, 'W');
+for (let i = 0; i < 6; i++) addBullet(35.0, 30 + i * 60, 80, 'B');
+SPAWNS.sort((a, b) => a.t - b.t);
+
+const state = {
+  mode: 'title',        // title | playing | win | lose
+  polarity: 'W',        // the core's current polarity: 'W' (white) or 'B' (black)
+  lives: 3, score: 0, combo: 0, bestCombo: 0,
+  absorbs: 0, purges: 0, hits: 0,
+  purgeMeter: 0,        // 0–100; at 100 the PURGE fires automatically
+  timeLeft: GAME_TIME, elapsed: 0,
+  bullets: [], spawnIdx: 0,
+  shards: [], pops: [], rings: [],
+  flash: 0, flashColor: '#ffffff', shake: 0, flipFlash: 0, comboPop: 0,
+  purgeRing: null,      // the expanding PURGE shockwave, or null
+};
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get('autoplay') === '1';
+window.__gameState = state; // playtest + capture poll this
+
+// A bullet's position is ANALYTIC: centre + dir × (SPAWN_R − speed × age).
+// No integration, so no floating-point drift across runs.
+function bulletPos(b) {
+  const d = SPAWN_R - b.speed * (state.elapsed - b.t);
+  return { x: CX + Math.cos(b.angle) * d, y: CY + Math.sin(b.angle) * d, r: d };
+}
+function spawnBullet(s) {
+  state.bullets.push({ t: s.t, angle: s.angle, speed: s.speed, color: s.color, born: state.elapsed });
+}
+function start() {
+  state.mode = 'playing';
+  state.polarity = 'W';
+  state.lives = 3; state.score = 0; state.combo = 0; state.bestCombo = 0;
+  state.absorbs = 0; state.purges = 0; state.hits = 0;
+  state.purgeMeter = 0;
+  state.timeLeft = GAME_TIME; state.elapsed = 0;
+  state.bullets = []; state.spawnIdx = 0;
+  state.shards = []; state.pops = []; state.rings = [];
+  state.flash = 0; state.shake = 0; state.flipFlash = 0; state.comboPop = 0;
+  state.purgeRing = null;
+}
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * 6.283 + state.elapsed * 3;
+    const sp = (speed || 140) * (0.4 + (i % 5) * 0.25);
+    state.shards.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.8, max: 0.8, color, size: 3 + (i % 3) * 2 });
+  }
+}
+function absorbBullet(b) {
+  // Guard: a PURGE fired earlier in this same step() may already have cleared
+  // this bullet (step() iterates a copy). indexOf -1 + splice(-1,1) would
+  // remove a random live bullet and double-count the score — return early.
+  const idx = state.bullets.indexOf(b);
+  if (idx === -1) return;
+  state.bullets.splice(idx, 1);
+  const p = bulletPos(b);
+  state.combo += 1;
+  state.bestCombo = Math.max(state.bestCombo, state.combo);
+  state.absorbs += 1;
+  const gained = 100 * state.combo;
+  state.score += gained;
+  state.comboPop = 0.6;
+  state.purgeMeter = Math.min(100, state.purgeMeter + PURGE_PER_ABSORB);
+  burst(p.x, p.y, b.color === 'W' ? '#eafcff' : '#ff2d78', 14, 120);
+  state.rings.push({ x: CX, y: CY, r: CORE_R, life: 0.3, max: 0.3, color: b.color === 'W' ? '#00e5ff' : '#ff2d78' });
+  state.pops.push({
+    x: Math.max(90, Math.min(W - 90, p.x)), y: Math.max(120, p.y - 20), life: 1.0, max: 1.0,
+    text: '+' + gained + (state.combo > 1 ? '  ×' + state.combo : ''),
+    color: b.color === 'W' ? '#eafcff' : '#ffc53d',
+  });
+  if (state.purgeMeter >= 100) firePurge();
+}
+function damageBullet(b) {
+  // Same guard as absorbBullet: skip if a PURGE already cleared this bullet.
+  const idx = state.bullets.indexOf(b);
+  if (idx === -1) return;
+  state.bullets.splice(idx, 1);
+  const p = bulletPos(b);
+  state.lives -= 1;
+  state.hits += 1;
+  state.combo = 0;
+  state.shake = 0.5; state.flash = 0.4; state.flashColor = '#ff2d78';
+  burst(p.x, p.y, '#ff2d78', 26, 200);
+  burst(CX, CY, '#ff5d7a', 20, 160);
+  state.rings.push({ x: CX, y: CY, r: CORE_R, life: 0.5, max: 0.5, color: '#ff2d78' });
+  if (state.lives <= 0) state.mode = 'lose';
+}
+function firePurge() {
+  state.purgeMeter = 0;
+  state.purges += 1;
+  state.purgeRing = { r: CORE_R, life: 0.9, max: 0.9 };
+  state.flash = 0.5; state.flashColor = '#ffffff';
+  state.shake = 0.35;
+  // the shockwave vaporises every bullet on screen: +150 each, combo kept
+  let cleared = 0;
+  for (const b of [...state.bullets]) {
+    const p = bulletPos(b);
+    burst(p.x, p.y, b.color === 'W' ? '#eafcff' : '#ff2d78', 10, 180);
+    state.score += 150;
+    cleared += 1;
+    state.bullets.splice(state.bullets.indexOf(b), 1);
+  }
+  state.pops.push({
+    x: W / 2, y: CY - 130, life: 1.4, max: 1.4,
+    text: 'PURGE!  +' + (cleared * 150) + '  (' + cleared + ' cleared)',
+    color: '#ffc53d',
+  });
+}
+function flipPolarity() {
+  state.polarity = state.polarity === 'W' ? 'B' : 'W';
+  state.flipFlash = 0.35;
+  state.rings.push({ x: CX, y: CY, r: CORE_R, life: 0.35, max: 0.35, color: state.polarity === 'W' ? '#00e5ff' : '#ff2d78' });
+}
+
+addEventListener('keydown', (e) => {
+  if (e.key === ' ' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    if (state.mode === 'playing') flipPolarity();
+    e.preventDefault();
+  }
+  if (e.key === 'Enter' && (state.mode === 'title' || state.mode === 'win' || state.mode === 'lose')) start();
+  if ((e.key === 'r' || e.key === 'R') && (state.mode === 'win' || state.mode === 'lose')) start();
+});
+addEventListener('pointerdown', () => {
+  // Touch: a tap starts from the title screen and restarts after a win/lose,
+  // mirroring Enter/R — without this a phone viewer can never leave the title.
+  if (state.mode === 'title' || state.mode === 'win' || state.mode === 'lose') start();
+  else if (state.mode === 'playing') flipPolarity();
+});
+
+// ---- autoplay: flip polarity to match the bullet that will hit soonest ----
+// The soonest bullet is the one with the smallest time-to-impact. The core
+// flips only when its polarity differs from that bullet's colour, so it
+// tracks the wave instead of jittering. The spawn table clusters same-colour
+// bullets, so the flips are flippable in time.
+function autoplayStep() {
+  if (state.bullets.length === 0) return;
+  let target = null, bestT = Infinity;
+  for (const b of state.bullets) {
+    const p = bulletPos(b);
+    const tti = (p.r - HIT_R) / b.speed;
+    if (tti < bestT) { bestT = tti; target = b; }
+  }
+  if (target && target.color !== state.polarity) flipPolarity();
+}
+
+function step() {
+  if (state.mode !== 'playing') return;
+  state.elapsed += DT;
+  state.timeLeft -= DT;
+  if (state.timeLeft <= 0) { state.timeLeft = 0; state.mode = 'win'; return; }
+  // spawn on the fixed table
+  while (state.spawnIdx < SPAWNS.length && SPAWNS[state.spawnIdx].t <= state.elapsed) {
+    spawnBullet(SPAWNS[state.spawnIdx]); state.spawnIdx++;
+  }
+  // autoplay flips before the bullets are resolved, same as a human tap
+  if (AUTOPLAY) autoplayStep();
+  // resolve bullets that reached the core (analytic positions, no drift)
+  for (const b of [...state.bullets]) {
+    const p = bulletPos(b);
+    if (p.r <= HIT_R) {
+      if (b.color === state.polarity) absorbBullet(b);
+      else damageBullet(b);
+      if (state.mode === 'lose') return;
+    }
+  }
+  // the PURGE shockwave expands; it already cleared the bullets when fired
+  if (state.purgeRing) {
+    state.purgeRing.r += 900 * DT;
+    state.purgeRing.life -= DT;
+    if (state.purgeRing.life <= 0 || state.purgeRing.r > 700) state.purgeRing = null;
+  }
+  // particles, popups, rings, flashes decay
+  for (const s of state.shards) { s.x += s.vx * DT; s.y += s.vy * DT; s.vx *= 0.98; s.vy *= 0.98; s.life -= DT; }
+  state.shards = state.shards.filter((s) => s.life > 0);
+  for (const p of state.pops) { p.y -= 34 * DT; p.life -= DT; }
+  state.pops = state.pops.filter((p) => p.life > 0);
+  for (const r of state.rings) { r.r += 260 * DT; r.life -= DT; }
+  state.rings = state.rings.filter((r) => r.life > 0);
+  if (state.flash > 0) state.flash -= DT;
+  if (state.shake > 0) state.shake -= DT;
+  if (state.flipFlash > 0) state.flipFlash -= DT;
+  if (state.comboPop > 0) state.comboPop -= DT;
+}
+
+function drawBullet(b) {
+  const p = bulletPos(b);
+  // fade in over the first 0.4 s after spawning (it enters from off-screen)
+  const age = state.elapsed - b.t;
+  const alpha = Math.min(1, age / 0.4);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const spr = b.color === 'W' ? SPRITE_W : SPRITE_B;
+  ctx.drawImage(spr, p.x - 26, p.y - 26, 52, 52);
+  ctx.restore();
+}
+function drawCore() {
+  const pulse = 1 + 0.05 * Math.sin(state.elapsed * 4);
+  const isW = state.polarity === 'W';
+  ctx.save();
+  ctx.translate(CX, CY);
+  // outer glow ring (the only shadowBlur in the per-frame draw — one element)
+  ctx.shadowColor = isW ? '#00e5ff' : '#ff2d78';
+  ctx.shadowBlur = 34;
+  ctx.strokeStyle = isW ? '#00e5ff' : '#ff2d78';
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * pulse, 0, 6.283); ctx.stroke();
+  // the core body: white = bright, black = dark with a bright rim
+  ctx.shadowBlur = 22;
+  ctx.fillStyle = isW ? '#f4feff' : '#160a24';
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * 0.82 * pulse, 0, 6.283); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = isW ? '#ffffff' : '#ff2d78';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * 0.82 * pulse, 0, 6.283); ctx.stroke();
+  // inner swirl, opposite colour to the body so the polarity reads at a glance
+  ctx.strokeStyle = isW ? '#00e5ff' : '#eafcff';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * 0.5 * pulse, state.elapsed * 1.8, state.elapsed * 1.8 + 4.4); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * 0.3 * pulse, -state.elapsed * 2.4, -state.elapsed * 2.4 + 4.0); ctx.stroke();
+  ctx.fillStyle = isW ? '#00e5ff' : '#ff2d78';
+  ctx.beginPath(); ctx.arc(0, 0, 7, 0, 6.283); ctx.fill();
+  // polarity label under the core
+  ctx.fillStyle = isW ? '#eafcff' : '#ff9ec4';
+  ctx.font = 'bold 22px "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(isW ? 'WHITE' : 'BLACK', 0, CORE_R + 34);
+  ctx.restore();
+  // flip flash: a quick ring when the polarity flips
+  if (state.flipFlash > 0) {
+    ctx.save();
+    ctx.globalAlpha = state.flipFlash / 0.35;
+    ctx.strokeStyle = isW ? '#00e5ff' : '#ff2d78';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(CX, CY, CORE_R + 14, 0, 6.283); ctx.stroke();
+    ctx.restore();
+  }
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,6,24,.72)'; ctx.fillRect(0, 0, W, 118);
+  ctx.fillStyle = '#eafcff'; ctx.font = 'bold 30px "Segoe UI", sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('POLARITY PURGE', 22, 38);
+  ctx.fillStyle = '#c9b8ff'; ctx.font = '22px "Segoe UI", sans-serif';
+  ctx.fillText(`ABSORBED ${state.absorbs}`, 22, 70);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = state.timeLeft < 10 ? '#ff5d7a' : '#eafcff';
+  ctx.font = 'bold 34px "Segoe UI", sans-serif';
+  ctx.fillText(`${Math.ceil(state.timeLeft)}s`, W - 22, 40);
+  ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 24px "Segoe UI", sans-serif';
+  ctx.fillText(`SCORE ${state.score}`, W - 22, 70);
+  // PURGE meter (a bar under the HUD): fills as you absorb; flashes when full
+  const mx = 22, mw = W - 44, my = 92, mh = 14;
+  ctx.fillStyle = 'rgba(255,255,255,.14)';
+  ctx.beginPath(); ctx.roundRect(mx, my, mw, mh, 7); ctx.fill();
+  const frac = state.purgeMeter / 100;
+  if (frac > 0) {
+    const g = ctx.createLinearGradient(mx, 0, mx + mw, 0);
+    g.addColorStop(0, '#00e5ff'); g.addColorStop(1, '#ff2d78');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.roundRect(mx, my, mw * frac, mh, 7); ctx.fill();
+  }
+  ctx.fillStyle = '#eafcff'; ctx.font = 'bold 16px "Segoe UI", sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(state.purgeMeter >= 100 ? 'PURGE!' : 'PURGE', mx, my + mh + 18);
+  // combo badge (pops when it climbs)
+  if (state.combo > 1) {
+    const s = 1 + state.comboPop * 0.6;
+    ctx.save();
+    ctx.translate(W / 2, 158); ctx.scale(s, s);
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ffc53d'; ctx.shadowBlur = 18;
+    ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 34px "Segoe UI", sans-serif';
+    ctx.fillText(`COMBO ×${state.combo}`, 0, 0);
+    ctx.restore();
+  }
+  // lives (hearts, top-left under the title)
+  for (let i = 0; i < 3; i++) {
+    ctx.save();
+    ctx.translate(34 + i * 36, 148);
+    ctx.fillStyle = i < state.lives ? '#ff2d78' : 'rgba(255,255,255,.18)';
+    ctx.shadowColor = i < state.lives ? '#ff2d78' : 'transparent'; ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.moveTo(0, 8);
+    ctx.bezierCurveTo(-12, -4, -7, -14, 0, -6);
+    ctx.bezierCurveTo(7, -14, 12, -4, 0, 8);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function panel(title, lines, accent) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.82)';
+  ctx.strokeStyle = accent; ctx.lineWidth = 3; ctx.shadowColor = accent; ctx.shadowBlur = 24;
+  const pw = 560, ph = 330, px = (W - pw) / 2, py = (H - ph) / 2 - 40;
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 22); ctx.fill(); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = accent; ctx.font = 'bold 50px "Segoe UI", sans-serif';
+  ctx.fillText(title, W / 2, py + 74);
+  ctx.fillStyle = '#eafcff'; ctx.font = '25px "Segoe UI", sans-serif';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, py + 134 + i * 40));
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  panel('POLARITY PURGE', ['Flip the light. Absorb your colour.', 'TAP to flip — match the bullet or take the hit.', '40 seconds  ·  3 lives  ·  purge to clear'], '#eafcff');
+  ctx.save(); ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 30px "Segoe UI", sans-serif';
+  const blink = Math.floor(state.elapsed * 2) % 2 === 0;
+  if (blink) ctx.fillText('PRESS ENTER TO START', W / 2, H / 2 + 205);
+  ctx.restore();
+}
+function drawEnd(won) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  if (won) panel('⚡ PURGED CLEAN!', [`${state.absorbs} bullets absorbed  ·  ${state.purges} purges`, `best combo ×${state.bestCombo}  ·  Score ${state.score}`, 'Press R to purge again'], '#00e5ff');
+  else panel('CORE BREACHED', ['A wrong colour slipped past the flip.', `${state.absorbs} absorbed  ·  Score ${state.score}`, 'Press R to try again'], '#ff2d78');
+}
+function draw() {
+  ctx.save();
+  // deterministic shake (sin-based, visual only — no Math.random in the draw path)
+  if (state.shake > 0) {
+    const m = state.shake * 14;
+    ctx.translate(Math.sin(state.elapsed * 91) * m * 0.5, Math.cos(state.elapsed * 113) * m * 0.5);
+  }
+  ctx.clearRect(-20, -20, W + 40, H + 40);
+  // background: deep violet + deterministic starfield
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#12082e'); g.addColorStop(0.55, '#0a0618'); g.addColorStop(1, '#160a2e');
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.save();
+  for (const s of stars) {
+    ctx.globalAlpha = 0.3 + 0.25 * Math.sin(state.elapsed * 2 + s.tw);
+    ctx.fillStyle = '#bfe9ff'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.283); ctx.fill();
+  }
+  ctx.restore();
+  // faint lane rings (spawn circle + hit circle) so the bullet paths read
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.lineWidth = 2;
+  ctx.setLineDash([4, 12]);
+  ctx.beginPath(); ctx.arc(CX, CY, SPAWN_R, 0, 6.283); ctx.stroke();
+  ctx.strokeStyle = 'rgba(0,229,255,.10)';
+  ctx.beginPath(); ctx.arc(CX, CY, HIT_R, 0, 6.283); ctx.stroke();
+  ctx.restore();
+  if (state.mode === 'title') {
+    // attract-mode backdrop: the core idle-pulsing behind the title panel
+    drawCore();
+  }
+  if (state.mode !== 'title') {
+    for (const b of state.bullets) drawBullet(b);
+    drawCore();
+    // shards
+    for (const s of state.shards) {
+      ctx.globalAlpha = Math.max(0, s.life / s.max);
+      ctx.fillStyle = s.color;
+      ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.life * 6);
+      ctx.fillRect(-s.size / 2, -s.size / 2, s.size, s.size * 0.6);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+    // shockwave rings (absorb + damage + flip)
+    for (const r of state.rings) {
+      ctx.globalAlpha = Math.max(0, r.life / r.max) * 0.8;
+      ctx.strokeStyle = r.color; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.283); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    // the PURGE shockwave: a huge expanding ring
+    if (state.purgeRing) {
+      const a = Math.max(0, state.purgeRing.life / state.purgeRing.max);
+      ctx.save();
+      ctx.globalAlpha = a * 0.9;
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 10;
+      ctx.beginPath(); ctx.arc(CX, CY, state.purgeRing.r, 0, 6.283); ctx.stroke();
+      ctx.strokeStyle = '#ff2d78'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(CX, CY, state.purgeRing.r * 0.94, 0, 6.283); ctx.stroke();
+      ctx.restore();
+    }
+    // score popups
+    ctx.save(); ctx.textAlign = 'center';
+    for (const p of state.pops) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.color; ctx.font = 'bold 28px "Segoe UI", sans-serif';
+      ctx.fillText(p.text, p.x, p.y);
+    }
+    ctx.restore();
+  }
+  drawHUD();
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'win') drawEnd(true);
+  if (state.mode === 'lose') drawEnd(false);
+  if (state.flash > 0) {
+    ctx.fillStyle = state.flashColor === '#ff2d78'
+      ? `rgba(255,45,120,${state.flash * 0.4})`
+      : `rgba(255,255,255,${state.flash * 0.35})`;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+  }
+  ctx.restore();
+}
+
+// fixed-timestep loop (deterministic autoplay regardless of frame rate)
+let acc = 0, last = performance.now();
+function frame(now) {
+  acc += Math.min(0.1, (now - last) / 1000); last = now;
+  while (acc >= DT) { if (state.mode === 'title') state.elapsed += DT; step(); acc -= DT; }
+  draw();
+  requestAnimationFrame(frame);
+}
+if (AUTOPLAY) { start(); state.elapsed = 0; }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
